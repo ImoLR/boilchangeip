@@ -34,6 +34,18 @@ const UNCONFIRMED_MESSAGE: &str =
 const CHANGE_RESPONSE_UNCONFIRMED_MESSAGE: &str =
     "换 IP 请求已发出，但 Boil API 响应暂时无法确认，正在查询最终 IP。";
 const CHANGE_IP_COOLDOWN_SAFETY_MARGIN: Duration = Duration::from_secs(3);
+/// Waits after rate-limit rejections whose "next available time" is already past; once
+/// these run out, a background change stops with `RateLimited` (rejections use no quota).
+#[cfg(not(test))]
+const STALE_RATE_LIMIT_BACKOFF: [Duration; 5] = [
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+    Duration::from_secs(120),
+    Duration::from_secs(300),
+    Duration::from_secs(600),
+];
+#[cfg(test)]
+const STALE_RATE_LIMIT_BACKOFF: [Duration; 5] = [Duration::ZERO; 5];
 const PQS_CHANGE_INTERVAL_WITH_MARGIN: Duration = Duration::from_secs(30 * 60 + 3);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1006,31 +1018,44 @@ impl ChangeIpCooldownState {
             next_allowed_at.filter(|timestamp| is_unix_timestamp(*timestamp))
         {
             self.record_next_available_at(request_at, next_allowed_at);
-        } else if let Some(cooldown) = self.cooldown {
-            self.next_changeip_available_at = request_at.checked_add(duration_secs_i64(cooldown));
+        }
+
+        // Boil may answer with a next_allowed_at that is not in the future (seen since
+        // 2026-12-07), so the learned cooldown is the floor for the next changeIP.
+        if let Some(cooldown) = self.cooldown {
+            let floor = request_at.saturating_add(duration_secs_i64(cooldown));
+            self.next_changeip_available_at = Some(
+                self.next_changeip_available_at
+                    .map_or(floor, |available_at| available_at.max(floor)),
+            );
         }
     }
 
-    fn record_rate_limit(&mut self, request_at: i64, api_next_available_at: i64) {
+    /// `available_at` already includes the safety margin (see `rate_limit_cooldown_hit`).
+    fn record_rate_limit(&mut self, request_at: i64, available_at: i64) {
         let base_at = self.last_changeip_at.unwrap_or(request_at);
-        self.record_next_available_at(base_at, api_next_available_at);
+        self.record_available_at(base_at, available_at);
     }
 
     fn record_next_available_at(&mut self, base_at: i64, api_next_available_at: i64) {
         let adjusted_available_at = api_next_available_at
             .saturating_add(duration_secs_i64(CHANGE_IP_COOLDOWN_SAFETY_MARGIN));
-        let observed_seconds = adjusted_available_at.saturating_sub(base_at);
+        self.record_available_at(base_at, adjusted_available_at);
+    }
+
+    fn record_available_at(&mut self, base_at: i64, available_at: i64) {
+        let observed_seconds = available_at.saturating_sub(base_at);
         let observed = Duration::from_secs(observed_seconds.max(1) as u64);
         let previous = self.cooldown.unwrap_or_default();
         if observed > previous {
             log::info!(
-                "changeIP cooldown 修正: previous={}s observed={}s api_next_available_at={api_next_available_at}",
+                "changeIP cooldown 修正: previous={}s observed={}s available_at={available_at}",
                 previous.as_secs(),
                 observed.as_secs()
             );
             self.cooldown = Some(observed);
         }
-        self.next_changeip_available_at = Some(adjusted_available_at);
+        self.next_changeip_available_at = Some(available_at);
     }
 }
 
@@ -1044,6 +1069,7 @@ where
     F: FnMut(ReconnectCooldown) -> Fut,
     Fut: Future<Output = ()>,
 {
+    let mut rate_limit_hits = 0;
     loop {
         let request_at = unix_now();
         let wait = {
@@ -1091,19 +1117,38 @@ where
                 return Ok(response);
             }
             Err(error) => {
-                if let Some(api_next_available_at) = parse_rate_limit_next_available_at(&error) {
+                if is_rate_limit_error(&error) {
+                    rate_limit_hits += 1;
+                    let api_next_available_at = parse_rate_limit_next_available_at(&error);
+                    let cooldown = {
+                        let state = change_ip_cooldown_state();
+                        let state = state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        rate_limit_cooldown_hit(
+                            &state,
+                            unix_now(),
+                            api_next_available_at,
+                            rate_limit_hits,
+                            &STALE_RATE_LIMIT_BACKOFF,
+                        )
+                    };
                     update_change_ip_cooldown(|state| {
-                        state.record_rate_limit(request_at, api_next_available_at)
+                        state.record_rate_limit(request_at, cooldown.available_at)
                     });
-                    let cooldown = cooldown_hit_or_zero(unix_now(), api_next_available_at);
-                    log::info!(
-                        "changeIP rate limited: server_id={} api_next_available_at={} wait={}s",
+                    log::warn!(
+                        "changeIP rate limited: server_id={} hit={rate_limit_hits} api_next_available_at={:?} wait={}s",
                         server.id,
                         api_next_available_at,
                         cooldown.remaining.as_secs()
                     );
                     match mode {
                         ChangeIpCooldownMode::FailFast => {
+                            return Err(ChangeIpAttemptError::Cooldown(cooldown));
+                        }
+                        ChangeIpCooldownMode::Wait
+                            if rate_limit_hits > STALE_RATE_LIMIT_BACKOFF.len() =>
+                        {
                             return Err(ChangeIpAttemptError::Cooldown(cooldown));
                         }
                         ChangeIpCooldownMode::Wait => {
@@ -1373,8 +1418,21 @@ fn parse_rate_limit_next_available_at(error: &BoilApiError) -> Option<i64> {
     last_integer_in_text(message).filter(|timestamp| is_unix_timestamp(*timestamp))
 }
 
+fn is_rate_limit_error(error: &BoilApiError) -> bool {
+    match error {
+        BoilApiError::ApiRejected { status, message } => {
+            *status == Some(reqwest::StatusCode::TOO_MANY_REQUESTS)
+                || is_rate_limit_message(message)
+        }
+        BoilApiError::HttpStatus { status } => *status == reqwest::StatusCode::TOO_MANY_REQUESTS,
+        _ => false,
+    }
+}
+
 fn is_rate_limit_message(message: &str) -> bool {
-    message.contains("频率限制") || message.contains("頻率限制")
+    message.contains("频率限制")
+        || message.contains("頻率限制")
+        || message.to_ascii_lowercase().contains("rate limit")
 }
 
 fn is_unix_timestamp(timestamp: i64) -> bool {
@@ -1388,12 +1446,37 @@ fn last_integer_in_text(text: &str) -> Option<i64> {
         .next_back()
 }
 
-fn cooldown_hit_or_zero(now: i64, api_next_available_at: i64) -> ChangeIpCooldownHit {
-    let available_at =
-        api_next_available_at.saturating_add(duration_secs_i64(CHANGE_IP_COOLDOWN_SAFETY_MARGIN));
-    let remaining = available_at.saturating_sub(now).max(0) as u64;
+/// When to try changeIP again after a rate-limit rejection (`hit_number` starts at 1).
+///
+/// A future "next available time" from Boil is trusted. Since 2026-12-07 Boil answers with
+/// the time of the last accepted change instead, which is already past; then the learned
+/// cooldown is used if it still lies ahead, otherwise `stale_backoff` grows per hit.
+fn rate_limit_cooldown_hit(
+    state: &ChangeIpCooldownState,
+    now: i64,
+    api_next_available_at: Option<i64>,
+    hit_number: usize,
+    stale_backoff: &[Duration],
+) -> ChangeIpCooldownHit {
+    let api_available_at = api_next_available_at
+        .map(|timestamp| {
+            timestamp.saturating_add(duration_secs_i64(CHANGE_IP_COOLDOWN_SAFETY_MARGIN))
+        })
+        .filter(|available_at| *available_at > now);
+    let learned_available_at = state
+        .last_changeip_at
+        .zip(state.cooldown)
+        .map(|(last_at, cooldown)| last_at.saturating_add(duration_secs_i64(cooldown)))
+        .filter(|available_at| *available_at > now);
+    let available_at = api_available_at
+        .or(learned_available_at)
+        .unwrap_or_else(|| {
+            let step = hit_number.clamp(1, stale_backoff.len().max(1)) - 1;
+            let backoff = stale_backoff.get(step).copied().unwrap_or_default();
+            now.saturating_add(duration_secs_i64(backoff))
+        });
     ChangeIpCooldownHit {
-        remaining: Duration::from_secs(remaining),
+        remaining: Duration::from_secs(available_at.saturating_sub(now).max(0) as u64),
         available_at,
     }
 }
@@ -1581,6 +1664,7 @@ mod tests {
         let status = match response.status {
             200 => "200 OK",
             400 => "400 Bad Request",
+            429 => "429 Too Many Requests",
             500 => "500 Internal Server Error",
             _ => "418 Unknown",
         };
@@ -1787,12 +1871,129 @@ mod tests {
             next_changeip_available_at: None,
         };
 
-        state.record_rate_limit(130, 120);
+        state.record_rate_limit(130, 123);
         assert_eq!(state.cooldown, Some(Duration::from_secs(30)));
 
-        state.record_rate_limit(130, 160);
+        state.record_rate_limit(130, 163);
         assert_eq!(state.cooldown, Some(Duration::from_secs(63)));
         assert_eq!(state.next_changeip_available_at, Some(163));
+    }
+
+    fn rate_limited_english(next_available_at: i64) -> MockResponse {
+        response(
+            400,
+            Box::leak(
+                format!(r#"{{"error":"Rate limited; next available time: {next_available_at}"}}"#)
+                    .into_boxed_str(),
+            ),
+        )
+    }
+
+    const TEST_BACKOFF: [Duration; 3] = [
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+        Duration::from_secs(120),
+    ];
+
+    #[test]
+    fn rate_limit_parser_extracts_english_next_available_timestamp() {
+        let error = BoilApiError::ApiRejected {
+            status: Some(reqwest::StatusCode::BAD_REQUEST),
+            message: "Rate limited; next available time: 1796673602".to_string(),
+        };
+
+        assert!(is_rate_limit_error(&error));
+        assert_eq!(parse_rate_limit_next_available_at(&error), Some(1796673602));
+    }
+
+    #[test]
+    fn http_429_is_rate_limit_without_timestamp() {
+        let error = BoilApiError::HttpStatus {
+            status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+        };
+
+        assert!(is_rate_limit_error(&error));
+        assert_eq!(parse_rate_limit_next_available_at(&error), None);
+        assert!(!is_rate_limit_error(&BoilApiError::ApiRejected {
+            status: Some(reqwest::StatusCode::BAD_REQUEST),
+            message: "Bad Request: invalid token format 400".to_string(),
+        }));
+    }
+
+    #[test]
+    fn future_api_next_available_time_is_trusted() {
+        let state = ChangeIpCooldownState::default();
+
+        let hit = rate_limit_cooldown_hit(&state, 1000, Some(1040), 1, &TEST_BACKOFF);
+
+        assert_eq!(hit.available_at, 1043);
+        assert_eq!(hit.remaining, Duration::from_secs(43));
+    }
+
+    #[test]
+    fn past_api_next_available_time_waits_for_learned_cooldown() {
+        // 2026-12-08: first change at 04:00:02, next server rejected at 04:00:10 with
+        // "next available time" = 04:00:02.
+        let state = ChangeIpCooldownState {
+            cooldown: Some(Duration::from_secs(46)),
+            last_changeip_at: Some(1796673602),
+            next_changeip_available_at: Some(1796673604),
+        };
+
+        let hit = rate_limit_cooldown_hit(&state, 1796673610, Some(1796673602), 1, &TEST_BACKOFF);
+
+        assert_eq!(hit.available_at, 1796673648);
+        assert_eq!(hit.remaining, Duration::from_secs(38));
+    }
+
+    #[test]
+    fn past_api_next_available_time_backs_off_once_learned_cooldown_is_over() {
+        let state = ChangeIpCooldownState {
+            cooldown: Some(Duration::from_secs(46)),
+            last_changeip_at: Some(1000),
+            next_changeip_available_at: Some(1046),
+        };
+
+        let first = rate_limit_cooldown_hit(&state, 1050, Some(1000), 1, &TEST_BACKOFF);
+        let second = rate_limit_cooldown_hit(&state, 1050, Some(1000), 2, &TEST_BACKOFF);
+        let beyond = rate_limit_cooldown_hit(&state, 1050, None, 9, &TEST_BACKOFF);
+
+        assert_eq!(first.available_at, 1080);
+        assert_eq!(second.available_at, 1110);
+        assert_eq!(beyond.available_at, 1170);
+    }
+
+    #[test]
+    fn stale_rate_limit_raises_learned_cooldown() {
+        let mut state = ChangeIpCooldownState {
+            cooldown: Some(Duration::from_secs(46)),
+            last_changeip_at: Some(1000),
+            next_changeip_available_at: Some(1046),
+        };
+
+        let hit = rate_limit_cooldown_hit(&state, 1050, Some(1000), 1, &TEST_BACKOFF);
+        state.record_rate_limit(1050, hit.available_at);
+
+        assert_eq!(state.cooldown, Some(Duration::from_secs(80)));
+        assert_eq!(state.next_changeip_available_at, Some(1080));
+    }
+
+    #[test]
+    fn successful_change_with_past_next_allowed_at_keeps_learned_cooldown() {
+        let mut state = ChangeIpCooldownState {
+            cooldown: Some(Duration::from_secs(46)),
+            last_changeip_at: None,
+            next_changeip_available_at: None,
+        };
+
+        state.record_success(1796673602, Some(1796673601));
+
+        assert_eq!(state.cooldown, Some(Duration::from_secs(46)));
+        assert_eq!(state.next_changeip_available_at, Some(1796673648));
+        assert_eq!(
+            state.cooldown_hit_at(1796673610).unwrap().remaining,
+            Duration::from_secs(38)
+        );
     }
 
     #[test]
@@ -2238,6 +2439,74 @@ mod tests {
                 "/api/v1/getIP",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn background_change_retries_after_english_rate_limit_with_past_timestamp() {
+        let past = unix_now().saturating_sub(60);
+        let mock = MockServer::start(vec![
+            ip(r#"{"ok":true,"ip":"42.1.1.1"}"#),
+            rate_limited_english(past),
+            rate_limited_english(past),
+            accepted(),
+            ip(r#"{"ok":true,"ip":"42.1.1.2"}"#),
+        ])
+        .await;
+        let client = BoilClient::with_api_base_url(&mock.base_url).unwrap();
+
+        let result = reconnect_one_with_current_ip_progress_cooldown_notify(
+            &client,
+            &server("english-rate-limit", true),
+            &policy(3),
+            None,
+            ChangeIpCooldownMode::Wait,
+            |_| async {},
+            |_| async {},
+        )
+        .await;
+
+        assert_eq!(result.status, ReconnectStatus::Success);
+        assert_eq!(mock.change_count(), 3);
+    }
+
+    #[tokio::test]
+    async fn background_change_stops_after_repeated_rate_limits() {
+        let past = unix_now().saturating_sub(60);
+        let mut responses = vec![ip(r#"{"ok":true,"ip":"42.1.1.1"}"#)];
+        responses.extend((0..=STALE_RATE_LIMIT_BACKOFF.len()).map(|_| rate_limited_english(past)));
+        let mock = MockServer::start(responses).await;
+        let client = BoilClient::with_api_base_url(&mock.base_url).unwrap();
+
+        let result = reconnect_one_with_current_ip_progress_cooldown_notify(
+            &client,
+            &server("rate-limit-exhausted", true),
+            &policy(3),
+            None,
+            ChangeIpCooldownMode::Wait,
+            |_| async {},
+            |_| async {},
+        )
+        .await;
+
+        assert_eq!(result.status, ReconnectStatus::RateLimited);
+        assert_eq!(result.poll_attempts, 0);
+        assert_eq!(mock.change_count(), STALE_RATE_LIMIT_BACKOFF.len() + 1);
+    }
+
+    #[tokio::test]
+    async fn http_429_change_is_rate_limited_not_unconfirmed() {
+        let mock = MockServer::start(vec![
+            ip(r#"{"ok":true,"ip":"42.1.1.1"}"#),
+            response(429, "Too Many Requests"),
+        ])
+        .await;
+        let client = BoilClient::with_api_base_url(&mock.base_url).unwrap();
+
+        let result = reconnect_one(&client, &server("http-429", true), &policy(3)).await;
+
+        assert_eq!(result.status, ReconnectStatus::RateLimited);
+        assert_eq!(mock.change_count(), 1);
+        assert_eq!(mock.records().len(), 2);
     }
 
     #[tokio::test]

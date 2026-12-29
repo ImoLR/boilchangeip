@@ -7,6 +7,7 @@ use crate::{config::AppConfig, timer::TimerManager};
 
 mod callbacks;
 mod change;
+mod checkip;
 mod commands;
 mod formatting;
 mod pairing;
@@ -119,6 +120,7 @@ pub(super) mod test_support {
             tg_pair_code: None,
             tg_pair_expires_at: None,
             migration_notice: None,
+            hooks: Default::default(),
         }
     }
 

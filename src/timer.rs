@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::{
     config::{
-        load_app_config, save_app_config, AppConfig, ServerConfig, ServerSelection,
+        load_daemon_config, save_app_config, AppConfig, ServerConfig, ServerSelection,
         ServerTimerConfig,
     },
     provider::ProviderClients,
@@ -397,6 +397,7 @@ async fn run_auto_change_locked(config: &AppConfig, server_id: &str) {
         result.status,
         result.changed
     );
+    crate::hooks::after_change(config, &result);
 
     let message = format_timer_result(&result);
     schedule_timer_follow_up(config, selected, result);
@@ -479,6 +480,7 @@ async fn run_auto_change_all_locked(config: &AppConfig) {
         batch.failure_count()
     );
     tg_notify(config, &format_timer_batch_result(&batch)).await;
+    crate::hooks::after_timer_round(config);
 }
 
 async fn notify_timer_processing(
@@ -542,7 +544,7 @@ async fn run_timer_preflight_retry(
 
         let _guard = TIMER_RUN_LOCK.lock().await;
         let attempt = TimerRetryAttempt::from_index(index);
-        let config = match load_app_config() {
+        let config = match load_daemon_config() {
             Ok(config) => config,
             Err(error) => {
                 log::warn!("定时换 IP 重试取消: 无法重新读取配置: {error}");
@@ -595,6 +597,7 @@ async fn run_timer_preflight_retry(
             },
         )
         .await;
+        crate::hooks::after_change(&config, &result);
 
         if result.status == ReconnectStatus::Success {
             tg_notify(&config, &format_timer_retry_success(&result)).await;
@@ -887,6 +890,7 @@ fn spawn_timer_follow_up(
 ) {
     let notify_config = config.clone();
     spawn_provider_follow_up(server.clone(), follow_up, move |result| async move {
+        crate::hooks::after_change(&notify_config, &result);
         tg_notify(&notify_config, &format_timer_follow_up_result(&result)).await;
     });
 }
@@ -1065,6 +1069,7 @@ mod tests {
             tg_pair_code: None,
             tg_pair_expires_at: None,
             migration_notice: None,
+            hooks: Default::default(),
         }
     }
 
@@ -1223,6 +1228,7 @@ mod tests {
             tg_pair_code: None,
             tg_pair_expires_at: None,
             migration_notice: None,
+            hooks: Default::default(),
         };
 
         apply_timer_update(
@@ -1267,6 +1273,7 @@ mod tests {
             tg_pair_code: None,
             tg_pair_expires_at: None,
             migration_notice: None,
+            hooks: Default::default(),
         };
 
         apply_timer_update(
@@ -1315,6 +1322,7 @@ mod tests {
             tg_pair_code: None,
             tg_pair_expires_at: None,
             migration_notice: None,
+            hooks: Default::default(),
         };
 
         apply_timer_update(
@@ -1345,6 +1353,7 @@ mod tests {
             tg_pair_code: None,
             tg_pair_expires_at: None,
             migration_notice: None,
+            hooks: Default::default(),
         };
 
         apply_timer_update(
@@ -1375,6 +1384,7 @@ mod tests {
             tg_pair_code: None,
             tg_pair_expires_at: None,
             migration_notice: None,
+            hooks: Default::default(),
         };
 
         let serialized = serde_json::to_string(&config.servers).unwrap();
@@ -1410,6 +1420,7 @@ mod tests {
             tg_pair_code: None,
             tg_pair_expires_at: None,
             migration_notice: None,
+            hooks: Default::default(),
         });
         let mut manager = TimerManager::new(config).await.unwrap();
 

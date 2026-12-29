@@ -335,6 +335,7 @@ mod tests {
             tg_pair_code: None,
             tg_pair_expires_at: None,
             migration_notice: None,
+            hooks: Default::default(),
         }
     }
 
@@ -362,6 +363,7 @@ mod tests {
             tg_pair_code: None,
             tg_pair_expires_at: None,
             migration_notice: Some("legacy config".to_string()),
+            hooks: Default::default(),
         };
         let error = ensure_new_config_ready(&config).unwrap_err();
         assert!(error.to_string().contains("legacy config"));

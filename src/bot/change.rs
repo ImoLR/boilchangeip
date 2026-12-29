@@ -299,11 +299,14 @@ pub(super) async fn confirm_and_change(
     )
     .await;
     send_reconnect_result(bot, chat_id, &result, ui_sessions).await;
+    crate::hooks::after_change(config, &result);
     let mut result = result;
     if let Some(follow_up) = result.follow_up.take() {
         // FACHost late check / second redial: background, reported as a separate message.
         let follow_up_bot = bot.clone();
+        let hook_config = config.clone();
         spawn_provider_follow_up(server.clone(), follow_up, move |result| async move {
+            crate::hooks::after_change(&hook_config, &result);
             let _ = follow_up_bot
                 .send_message(
                     chat_id,

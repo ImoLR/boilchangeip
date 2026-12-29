@@ -129,6 +129,7 @@ mod tests {
             tg_pair_code: None,
             tg_pair_expires_at: None,
             migration_notice: None,
+            hooks: Default::default(),
         }
     }
 

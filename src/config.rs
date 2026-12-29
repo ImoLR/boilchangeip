@@ -9,6 +9,8 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use teloxide::prelude::*;
 
+use crate::hooks::HookConfig;
+
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
@@ -205,6 +207,8 @@ pub struct AppConfig {
     pub tg_pair_code: Option<PairingCode>,
     pub tg_pair_expires_at: Option<u64>,
     pub migration_notice: Option<String>,
+    /// External commands; only the daemon loads them (`load_daemon_config`), the CLI never does.
+    pub hooks: HookConfig,
 }
 
 impl fmt::Debug for AppConfig {
@@ -259,6 +263,7 @@ impl AppConfig {
                     tg_pair_code: parse_pairing_code(&vars)?,
                     tg_pair_expires_at: parse_pair_expires_at(&vars)?,
                     migration_notice: Some(legacy_config_migration_notice().to_string()),
+                    hooks: HookConfig::default(),
                 });
             }
             anyhow::bail!("缺少 BOIL_SERVERS 配置");
@@ -277,6 +282,7 @@ impl AppConfig {
             tg_pair_code: parse_pairing_code(&vars)?,
             tg_pair_expires_at: parse_pair_expires_at(&vars)?,
             migration_notice: None,
+            hooks: HookConfig::default(),
         })
     }
 
@@ -292,7 +298,17 @@ impl AppConfig {
     }
 }
 
+/// Config for CLI commands: never carries hooks, so e.g. `boil change` cannot fire one.
 pub fn load_app_config() -> anyhow::Result<AppConfig> {
+    app_config_from_owned_vars(&load_config_vars()?, false)
+}
+
+/// Config for the daemon / bot: same as `load_app_config` plus the optional hook commands.
+pub fn load_daemon_config() -> anyhow::Result<AppConfig> {
+    app_config_from_owned_vars(&load_config_vars()?, true)
+}
+
+fn load_config_vars() -> anyhow::Result<Vec<(String, String)>> {
     let path = config_path();
     let mut owned_vars: Vec<(String, String)> = Vec::new();
     if path.exists() {
@@ -303,11 +319,22 @@ pub fn load_app_config() -> anyhow::Result<AppConfig> {
         dotenvy::dotenv().ok();
     }
     owned_vars.extend(std::env::vars());
+    Ok(owned_vars)
+}
+
+fn app_config_from_owned_vars(
+    owned_vars: &[(String, String)],
+    with_hooks: bool,
+) -> anyhow::Result<AppConfig> {
     let borrowed_vars: Vec<(&str, &str)> = owned_vars
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
-    AppConfig::from_env_vars(borrowed_vars)
+    let mut config = AppConfig::from_env_vars(borrowed_vars.iter().copied())?;
+    if with_hooks {
+        config.hooks = HookConfig::from_env_vars(&borrowed_vars);
+    }
+    Ok(config)
 }
 
 pub fn save_app_config(config: &AppConfig) -> anyhow::Result<()> {
@@ -2012,5 +2039,101 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn hook_config_content() -> String {
+        use crate::hooks::tests::{PROD_AFTER_CHANGE, PROD_AFTER_TIMER, PROD_CHECKIP};
+        format!(
+            "BOIL_SERVERS={}\nTG_CHAT_ID='5746613245'\nBOIL_HOOK_AFTER_TIMER='{PROD_AFTER_TIMER}'\nBOIL_HOOK_AFTER_CHANGE='{PROD_AFTER_CHANGE}'\nBOIL_CHECKIP_COMMAND='{PROD_CHECKIP}'\n",
+            shell_single_quote(ONE_SERVER)
+        )
+    }
+
+    fn success_result(server_id: &str) -> crate::reconnect::ReconnectResult {
+        crate::reconnect::ReconnectResult {
+            server_id: server_id.to_string(),
+            server_name: server_id.to_string(),
+            old_ip: None,
+            new_ip: None,
+            changed: true,
+            uses_left: None,
+            next_allowed_at: None,
+            status: crate::reconnect::ReconnectStatus::Success,
+            message: None,
+            poll_attempts: 1,
+            dial_attempts: 0,
+            provider_dial_count: None,
+            follow_up: None,
+        }
+    }
+
+    /// `boil change` (and every other CLI command) loads config via `load_app_config`, which never
+    /// carries hooks — so the CLI cannot spawn anything even with all hooks configured. ip-check uses
+    /// `boil change` for its re-change; this is what keeps it from recursing.
+    #[test]
+    fn cli_config_never_carries_hooks_so_cli_change_cannot_spawn() {
+        use crate::hooks::{
+            after_change_with, after_timer_round_with, start_checkip_with, tests::RecordingSpawner,
+        };
+        let vars = parse_config_env_content(&hook_config_content()).unwrap();
+
+        let cli = app_config_from_owned_vars(&vars, false).unwrap();
+        assert_eq!(cli.hooks, HookConfig::default());
+        let spawner = RecordingSpawner::default();
+        assert!(!after_change_with(
+            &cli,
+            &success_result("primary"),
+            &spawner
+        ));
+        assert!(!after_timer_round_with(&cli, &spawner));
+        assert_eq!(start_checkip_with(&cli, None, "1", &spawner), None);
+        assert!(spawner.argvs().is_empty());
+
+        let daemon = app_config_from_owned_vars(&vars, true).unwrap();
+        assert!(daemon.hooks.after_timer.is_some());
+        assert!(daemon.hooks.checkip.is_some());
+        assert!(after_change_with(
+            &daemon,
+            &success_result("primary"),
+            &spawner
+        ));
+        let argv = spawner.argvs().remove(0);
+        assert_eq!(argv[0], "systemd-run");
+        assert_eq!(argv[argv.len() - 2..], ["--server", "primary"]);
+    }
+
+    #[test]
+    fn saving_config_keeps_hook_lines() {
+        let dir = std::env::temp_dir().join(format!(
+            "boilchangeip-hook-config-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.env");
+        let content = hook_config_content();
+        std::fs::write(&path, &content).unwrap();
+
+        let vars = parse_config_env_content(&content).unwrap();
+        let mut app = app_config_from_owned_vars(&vars, true).unwrap();
+        app.change_ip_cooldown = Some(ChangeIpCooldownConfig {
+            cooldown_seconds: Some(46),
+            last_changeip_at: Some(1),
+            next_changeip_available_at: Some(47),
+        });
+        save_app_config_to_path(&app, &path).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        for line in content
+            .lines()
+            .filter(|line| line.starts_with("BOIL_HOOK_") || line.starts_with("BOIL_CHECKIP_"))
+        {
+            assert!(saved.contains(line), "missing: {line}");
+        }
+        let reloaded =
+            app_config_from_owned_vars(&parse_config_env_content(&saved).unwrap(), true).unwrap();
+        assert_eq!(reloaded.hooks, app.hooks);
+        assert!(saved.contains("BOIL_CHANGEIP_COOLDOWN="));
     }
 }

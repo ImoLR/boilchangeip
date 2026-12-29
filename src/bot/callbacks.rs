@@ -6,6 +6,7 @@ use crate::timer::{TimerTarget, TimerUpdate};
 
 use super::{
     change::{confirm_and_change, show_change_confirmation, tg_change, tg_check},
+    checkip::tg_checkip,
     commands::send_help,
     pairing::is_authorized_callback_chat,
     server_delete::{delete_server_from_config, show_server_delete_confirmation},
@@ -29,6 +30,7 @@ pub(super) enum CallbackAction<'a> {
     MenuChange,
     MenuTimer,
     MenuHelp,
+    MenuCheckIp,
     SelectStatus(&'a str),
     SelectCheck(&'a str),
     SelectChange(&'a str),
@@ -146,6 +148,10 @@ pub(super) async fn handle_callback(
         }
         CallbackAction::MenuHelp => {
             let _ = send_help(&bot, chat_id).await;
+        }
+        CallbackAction::MenuCheckIp => {
+            let config_snapshot = shared.config.lock().await.clone();
+            tg_checkip(&bot, chat_id, &config_snapshot, "").await;
         }
         CallbackAction::SelectStatus(server_id) => {
             let server_id = server_id.to_string();
@@ -460,6 +466,7 @@ pub(super) fn parse_callback(data: &str) -> CallbackAction<'_> {
         "menu:change" => return CallbackAction::MenuChange,
         "menu:timer" => return CallbackAction::MenuTimer,
         "menu:help" => return CallbackAction::MenuHelp,
+        "menu:checkip" => return CallbackAction::MenuCheckIp,
         _ => {}
     }
 
@@ -571,6 +578,7 @@ mod tests {
             parse_callback("server_edit_token:hk-01"),
             CallbackAction::ServerEditToken("hk-01")
         );
+        assert_eq!(parse_callback("menu:checkip"), CallbackAction::MenuCheckIp);
     }
 
     #[test]

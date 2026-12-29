@@ -11,6 +11,7 @@ use crate::config::AppConfig;
 
 use super::{
     change::{tg_change, tg_check},
+    checkip::tg_checkip,
     pairing::handle_pair_command,
     server_edit::{handle_server_edit_input, show_token_server_picker},
     server_list::show_servers,
@@ -37,6 +38,8 @@ pub(super) enum Command {
     Change(String),
     #[command(description = "查看定时换 IP 配置")]
     Timer,
+    #[command(description = "运行 IP 检测")]
+    Checkip(String),
     #[command(description = "查看服务器列表")]
     Servers,
     #[command(description = "添加服务器 Token")]
@@ -166,6 +169,10 @@ pub(super) async fn handle_command(
             let config_snapshot = shared.config.lock().await.clone();
             show_token_server_picker(&bot, msg.chat.id, &config_snapshot).await;
         }
+        Command::Checkip(arg) => {
+            let config_snapshot = shared.config.lock().await.clone();
+            tg_checkip(&bot, msg.chat.id, &config_snapshot, &arg).await;
+        }
         Command::Pair(_) => unreachable!("pair command is handled before authorization"),
     }
     Ok(())
@@ -261,6 +268,7 @@ fn bot_command_specs() -> &'static [(&'static str, &'static str)] {
         ("status", "查看 VPS 当前状态"),
         ("change", "更换已启用 VPS 的 IP"),
         ("timer", "管理定时换 IP"),
+        ("checkip", "运行 IP 检测（可加 server id）"),
         ("servers", "查看服务器列表"),
         ("addserver", "添加服务器 Token"),
         ("edittoken", "修改服务器 Token"),
@@ -274,10 +282,10 @@ pub(super) fn start_menu_keyboard() -> InlineKeyboardMarkup {
             InlineKeyboardButton::callback("➕ 添加服务器", "menu:addserver"),
             InlineKeyboardButton::callback("🖥 服务器列表", "menu:servers"),
         ],
-        vec![InlineKeyboardButton::callback(
-            "🔑 修改 Token",
-            "menu:edittoken",
-        )],
+        vec![
+            InlineKeyboardButton::callback("🔑 修改 Token", "menu:edittoken"),
+            InlineKeyboardButton::callback("🔍 IP 检测", "menu:checkip"),
+        ],
         vec![
             InlineKeyboardButton::callback("📊 查看状态", "menu:status"),
             InlineKeyboardButton::callback("🔄 更换 IP", "menu:change"),
@@ -357,6 +365,7 @@ mod tests {
                 "status",
                 "change",
                 "timer",
+                "checkip",
                 "servers",
                 "addserver",
                 "edittoken",
@@ -398,6 +407,14 @@ mod tests {
             Ok(Command::Change(argument)) if argument.is_empty()
         ));
         assert!(matches!(Command::parse("/timer", ""), Ok(Command::Timer)));
+        assert!(matches!(
+            Command::parse("/checkip", ""),
+            Ok(Command::Checkip(argument)) if argument.is_empty()
+        ));
+        assert!(matches!(
+            Command::parse("/checkip server-1", ""),
+            Ok(Command::Checkip(argument)) if argument == "server-1"
+        ));
         assert!(matches!(
             Command::parse("/servers", ""),
             Ok(Command::Servers)
@@ -442,6 +459,7 @@ mod tests {
         assert!(debug.contains("🔄 更换 IP"));
         assert!(debug.contains("⏰ 定时换 IP"));
         assert!(debug.contains("❓ 帮助"));
+        assert!(debug.contains("menu:checkip"));
         assert!(!debug.contains("hidden-token"));
     }
 

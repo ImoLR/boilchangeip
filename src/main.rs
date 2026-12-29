@@ -4,6 +4,7 @@ mod cli;
 mod config;
 mod core;
 mod fachost;
+mod hooks;
 mod pqs;
 mod provider;
 mod reconnect;
@@ -108,11 +109,11 @@ async fn main() -> anyhow::Result<()> {
             cli::cmd_change(&config, target.server.as_deref(), target.all).await?;
         }
         Some(Commands::Daemon) => {
-            let config = Arc::new(config::load_app_config()?);
+            let config = Arc::new(config::load_daemon_config()?);
             run_daemon(config).await?;
         }
         Some(Commands::Bot) => {
-            let config = config::load_app_config()?;
+            let config = config::load_daemon_config()?;
             bot::run(config).await?;
         }
         Some(Commands::Setup) => {

@@ -280,9 +280,11 @@ boil bot
 | `/timer` | 管理全部 Server 和单台 VPS 的定时换 IP |
 | `/servers` | 查看服务器列表，并进入状态、更换 IP、定时、编辑、删除和排序操作 |
 | `/addserver` | 启动添加服务器向导 |
+| `/checkip` | 运行 `BOIL_CHECKIP_COMMAND`（全部 VPS）；未配置时回复「未配置 IP 检测」 |
+| `/checkip hk-01` | 只检测指定 VPS |
 
 Bot 启动时会同步 Telegram 原生命令菜单，私聊输入框左下角可直接打开 Menu。
-菜单包含 `/start`、`/status`、`/change`、`/timer`、`/servers`、`/addserver` 和 `/help`。`/check` 仍可使用，但不显示在原生命令菜单中。
+菜单包含 `/start`、`/status`、`/change`、`/timer`、`/checkip`、`/servers`、`/addserver`、`/edittoken` 和 `/help`；`/start` 菜单里也有「🔍 IP 检测」按钮（= `/checkip`）。`/check` 仍可使用，但不显示在原生命令菜单中。
 
 首次配对流程：
 
@@ -364,6 +366,33 @@ BOIL_GLOBAL_TIMER='{
 全局任务触发时会重新读取当前 `enabled=true` 的 Server 集合，按配置顺序串行执行。
 全局任务和单机任务如果同一分钟触发，会通过进程内执行锁排队，避免并发
 `changeIP`。
+
+## 外部命令钩子（可选）
+
+daemon 可以在换 IP 后启动一个外部命令（例如独立的 IP 检测工具），Telegram `/checkip` 也可以手动启动。
+boil 只负责启动命令，不关心命令做什么。三项都不配置时行为与以前完全一样。
+
+| 配置 | 何时运行 |
+| --- | --- |
+| `BOIL_HOOK_AFTER_TIMER` | 全局定时（`BOIL_GLOBAL_TIMER`）一轮全部处理完后运行一次；不等 FACHost / Tcscloud 的延迟跟进 |
+| `BOIL_HOOK_AFTER_CHANGE` | daemon 在全局一轮之外成功换了某台 VPS 的 IP 后运行：Telegram `/change`（含按钮）、单台定时、定时预检失败后的重试、FACHost / Tcscloud 延迟跟进最终确认成功。只在确认 IP 已变化（✅ 换 IP 成功）时运行 |
+| `BOIL_CHECKIP_COMMAND` | Telegram `/checkip`（全部）、`/checkip <server id>` 或开始菜单「🔍 IP 检测」 |
+
+- 值是 JSON 字符串数组（argv），**不经过 shell**；用单引号包起来写进 `config.env`。
+- 占位符：`{server_id}`、`{chat_id}`（钩子里 = `TG_CHAT_ID`，`/checkip` 里 = 发命令的聊天）、`{ts}`（Unix 秒）。
+- 整个参数就是占位符且没有值时，该参数和紧挨在前面的 flag 一起去掉（`"--server","{server_id}"` 在 `/checkip` 不带 server 时整对消失）；`--flag={server_id}` 没有值时整个去掉。
+- 占位符嵌在更长的参数里（如 `--unit=ip-check-{server_id}-{ts}`）时，值只保留字母、数字、`-`、`_`，其他字符换成 `_`，保证是合法的 systemd unit 名。
+- 命令在后台启动，不等待结束（stdin / stdout 为空，stderr 只在失败时写进日志）；启动失败或退出码非 0 只记 WARN，绝不影响换 IP。
+- 只有 `boil daemon` / `boil bot` 读取这些配置；`boil change` 等 CLI 命令**永远不会**运行钩子，外部工具可以安全地用 `boil change` 再换一次而不会递归。
+- 值不是合法 JSON 数组时启动日志 WARN 并当作未配置；修改后需重启服务。
+
+示例（命令交给 `systemd-run`，与 boil 进程分离）：
+
+```bash
+BOIL_HOOK_AFTER_TIMER='["systemd-run","--no-block","--collect","--unit=ip-check-timer-{ts}","/usr/local/bin/ip-check","run","--trigger","boil-timer"]'
+BOIL_HOOK_AFTER_CHANGE='["systemd-run","--no-block","--collect","--unit=ip-check-change-{server_id}-{ts}","/usr/local/bin/ip-check","run","--trigger","boil-change","--server","{server_id}"]'
+BOIL_CHECKIP_COMMAND='["systemd-run","--no-block","--collect","--unit=ip-check-tg-{ts}","/usr/local/bin/ip-check","check","--server","{server_id}","--chat","{chat_id}"]'
+```
 
 ## 安装目录与自定义
 

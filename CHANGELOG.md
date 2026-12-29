@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.2.26 - 2026-12-29
+
+### 新增
+
+- 可选外部命令钩子（JSON argv，不经 shell）：`BOIL_HOOK_AFTER_TIMER` 在全局定时一轮处理完后运行一次；`BOIL_HOOK_AFTER_CHANGE` 在 daemon 于一轮之外确认换 IP 成功后运行（Telegram `/change`、单台定时、预检重试、延迟跟进）。占位符 `{server_id}` / `{chat_id}` / `{ts}`。
+- Telegram `/checkip`、`/checkip <server id>` 与开始菜单「🔍 IP 检测」：运行 `BOIL_CHECKIP_COMMAND`，立即回复「🔍 已开始检测，结果稍后发送」；未配置时回复「未配置 IP 检测」。
+- 命令后台启动、不等待，失败只记 WARN，不影响换 IP；CLI（含 `boil change`）永远不运行钩子。不配置时行为不变。
+
 ## v2.2.25 - 2026-12-08
 
 ### 修复
